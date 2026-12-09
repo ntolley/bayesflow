@@ -24,10 +24,14 @@ PARAMETER_NAMES = [
     "early_feedforward_gain",
     "feedback_gain",
     "late_feedforward_gain",
+    "early_feedforward_sd",
+    "feedback_sd",
+    "late_feedforward_sd",
     "observation_gain",
 ]
 TIMING_NAMES = PARAMETER_NAMES[:3]
 GAIN_NAMES = PARAMETER_NAMES[3:6]
+SD_NAMES = PARAMETER_NAMES[6:9]
 PARAMETER_LABELS = [
     "Early feedforward time (ms)",
     "Feedback delay (ms)",
@@ -35,6 +39,9 @@ PARAMETER_LABELS = [
     "Early feedforward gain",
     "Feedback gain",
     "Late feedforward gain",
+    "Early feedforward SD (ms)",
+    "Feedback SD (ms)",
+    "Late feedforward SD (ms)",
     "Dipole amplitude scale",
 ]
 PRIOR_SPECS = {
@@ -44,6 +51,9 @@ PRIOR_SPECS = {
     "early_feedforward_gain": {"family": "lognormal", "median": 1.0, "log_sd": 0.70},
     "feedback_gain": {"family": "lognormal", "median": 1.0, "log_sd": 0.70},
     "late_feedforward_gain": {"family": "lognormal", "median": 1.0, "log_sd": 0.70},
+    "early_feedforward_sd": {"family": "lognormal", "median": 2.47, "log_sd": 1.0},
+    "feedback_sd": {"family": "lognormal", "median": 3.85, "log_sd": 1.0},
+    "late_feedforward_sd": {"family": "lognormal", "median": 8.33, "log_sd": 1.0},
     "observation_gain": {"family": "gamma", "shape": 2.0, "scale": 2.0},
 }
 REFERENCE_PARAMETERS = {
@@ -53,6 +63,9 @@ REFERENCE_PARAMETERS = {
     "early_feedforward_gain": 1.0,
     "feedback_gain": 1.0,
     "late_feedforward_gain": 1.0,
+    "early_feedforward_sd": 2.47,
+    "feedback_sd": 3.85,
+    "late_feedforward_sd": 8.33,
     "observation_gain": 1.0,
 }
 
@@ -101,7 +114,8 @@ DISTAL_DELAYS = {
 }
 
 DATA_PATH = Path(__file__).with_name("hnn_integration_fast.npz")
-EXPERIMENTAL_DATA_PATH = Path(__file__).with_name("yes_trial_S1_ERP_all_avg.txt")
+THRESH_EXPERIMENTAL_DATA_PATH = Path(__file__).with_name("yes_trial_S1_ERP_all_avg.txt")
+SUPRATHRESH_EXPERIMENTAL_DATA_PATH = Path(__file__).with_name("S1_SupraT.txt")
 
 _SPLIT_SIZES = {"train": 4096, "validation": 512, "test": 256}
 _EXPECTED_CACHE_METADATA = {
@@ -111,7 +125,7 @@ _EXPECTED_CACHE_METADATA = {
     "tstop_ms": TSTOP,
     "dt_ms": 0.025,
     "smooth_ms": 20.0,
-    "dipole_scale": 3000.0,
+    "dipole_scale": 33000.0,
     "measurement_noise_sd_nAm": NOISE_SD,
     "design": "LatinHypercube",
     "prior_specs": PRIOR_SPECS,
@@ -133,12 +147,15 @@ def _set_hnn_parameters(parameters, net):
     early_gain = float(parameters["early_feedforward_gain"])
     feedback_gain = float(parameters["feedback_gain"])
     late_gain = float(parameters["late_feedforward_gain"])
+    early_sd = float(parameters["early_feedforward_sd"])
+    feedback_sd = float(parameters["feedback_sd"])
+    late_sd = float(parameters["late_feedforward_sd"])
     event_seed = int(np.random.randint(1, np.iinfo(np.int32).max - 2))
 
     net.add_evoked_drive(
         "evprox1",
         mu=early_time,
-        sigma=2.47,
+        sigma=early_sd,
         numspikes=1,
         location="proximal",
         n_drive_cells="n_cells",
@@ -150,7 +167,7 @@ def _set_hnn_parameters(parameters, net):
     net.add_evoked_drive(
         "evdist1",
         mu=feedback_time,
-        sigma=3.85,
+        sigma=feedback_sd,
         numspikes=1,
         location="distal",
         n_drive_cells="n_cells",
@@ -163,7 +180,7 @@ def _set_hnn_parameters(parameters, net):
     net.add_evoked_drive(
         "evprox2",
         mu=late_time,
-        sigma=8.33,
+        sigma=late_sd,
         numspikes=1,
         location="proximal",
         n_drive_cells="n_cells",
@@ -176,7 +193,10 @@ def _set_hnn_parameters(parameters, net):
 
 def _waveform_from_result(result):
     observation_gain = float(result["param_values"]["observation_gain"])
-    dipole = result["dpl"][0].copy().smooth(window_len=20).scale(3000 * observation_gain)
+    # observation_gain = 1 # removing for now to test
+    dipole = result["dpl"][0].copy().smooth(
+        window_len=_EXPECTED_CACHE_METADATA['smooth_ms']).scale(
+            _EXPECTED_CACHE_METADATA['dipole_scale'] * observation_gain)
     waveform = np.interp(TIME_GRID, dipole.times, dipole.data["agg"])
     waveform -= waveform[TIME_GRID <= 20.0].mean()
     return waveform + np.random.normal(0.0, NOISE_SD, TIME_GRID.size)
@@ -194,9 +214,9 @@ def simulate_parameter_batch(parameter_draws, *, n_jobs=4):
     parameter_grid = {name: parameter_draws[name].ravel() for name in PARAMETER_NAMES}
     batch = BatchSimulate(
         set_params=_set_hnn_parameters,
-        net=neymotin_2020_model(mesh_shape=(3, 3)),
+        net=neymotin_2020_model(mesh_shape=(3,3)),
         tstop=TSTOP,
-        dt=0.025,
+        dt=_EXPECTED_CACHE_METADATA['dt_ms'],
         n_trials=1,
         batch_size=64,
         clear_cache=True,
@@ -289,9 +309,9 @@ def load_dataset(*, regenerate=False, n_jobs=4):
     return _read_cache()
 
 
-def load_experimental_waveform():
+def load_experimental_waveform(data_path=THRESH_EXPERIMENTAL_DATA_PATH):
     """Load, interpolate, and center the recorded tactile-MEG waveform."""
-    recorded = np.loadtxt(EXPERIMENTAL_DATA_PATH)
+    recorded = np.loadtxt(data_path)
     waveform = np.interp(TIME_GRID, recorded[:, 0], recorded[:, 1])
     waveform -= waveform[TIME_GRID <= 20.0].mean()
     return np.array(waveform, dtype=np.float32)
@@ -306,6 +326,7 @@ __all__ = [
     "PARAMETER_NAMES",
     "PRIOR_SPECS",
     "REFERENCE_PARAMETERS",
+    "SD_NAMES",
     "TIME_GRID",
     "TIMING_NAMES",
     "load_dataset",
